@@ -12,18 +12,22 @@ Supports two auth modes selected automatically by environment variables:
 """
 
 import asyncio
+import hashlib
 import json
 import logging
 import os
 import pathlib
 import sys
 import uuid
+from dataclasses import dataclass
+from typing import Any
 from urllib.parse import urlparse
 
 from dotenv import load_dotenv
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
+from azure.ai.agentserver.activity import ActivityAgentServerHost
 from azure.ai.agentserver.invocations import InvocationAgentServerHost
 from azure.ai.agentserver.responses import (
     CreateResponse,
@@ -35,6 +39,7 @@ from copilot import CopilotClient, NamedProviderConfig, PermissionHandler
 from copilot.session_events import SessionEventType
 
 from event_log import SessionEventLogger
+from m365_progress import stream_turn
 
 load_dotenv(override=False)
 
@@ -44,17 +49,31 @@ logger = logging.getLogger(__name__)
 logging.getLogger("azure.identity").setLevel(logging.WARNING)
 
 
-class HarnessHost(InvocationAgentServerHost, ResponsesAgentServerHost):
-    """Serves both protocols: invocations (playground, CLI) and responses (Teams)."""
+class HarnessHost(ActivityAgentServerHost, InvocationAgentServerHost, ResponsesAgentServerHost):
+    """Serves activity (Microsoft 365 Copilot, Teams), invocations (playground, CLI), and responses."""
 
 
 app = HarnessHost()
 
+
+@dataclass
+class _ChatSession:
+    session_id: str
+    session: Any
+    lock: asyncio.Lock
+
+
 _client: CopilotClient | None = None
-_session = None
-_session_id: str | None = None
+_client_lock = asyncio.Lock()
+_sessions: dict[str, _ChatSession] = {}
+_sessions_lock = asyncio.Lock()
+_DEFAULT_SESSION_ID = os.environ.get("FOUNDRY_AGENT_SESSION_ID") or str(uuid.uuid4())
 _skills_dir = str(pathlib.Path(__file__).parent / "skills")
 _BYOK_PROVIDER_NAME = "foundry"
+_WELCOME = (
+    "Hi! I build Rayfin apps and deploy them to Microsoft Fabric. Describe the app you "
+    "want, for example: \"Build a static customer support dashboard and deploy it to Fabric.\" "
+    "I'll show my progress while I work.")
 # The bundled runtime's default preamble introduces itself as the "GitHub Copilot CLI";
 # replace only that section and keep the rest of the harness prompt intact.
 _SYSTEM_MESSAGE = {
@@ -115,79 +134,92 @@ def _byok_provider() -> tuple[NamedProviderConfig | None, str | None]:
     return provider, model
 
 
-def _workspace_root() -> str:
+def _workspace_root(subdir: str = "") -> str:
     """Session workspace: the persistent $HOME when hosted, a local folder otherwise."""
     if os.environ.get("FOUNDRY_HOSTING_ENVIRONMENT"):
         root = pathlib.Path.home()
     else:
         root = pathlib.Path(__file__).parent / ".workspace"
+    if subdir:
+        root = root / subdir
     root.mkdir(parents=True, exist_ok=True)
     return str(root)
 
 
-async def _ensure_session():
-    """Resume a persisted session or create a new one (lazy, runs once)."""
-    global _client, _session, _session_id
-    if _session is not None:
-        return
-
-    _session_id = os.environ.get("FOUNDRY_AGENT_SESSION_ID")
-    if not _session_id:
-        _session_id = str(uuid.uuid4())
-        logger.warning("FOUNDRY_AGENT_SESSION_ID not set, using: %s", _session_id)
-
-    github_token = os.environ.get("GITHUB_TOKEN")
-    provider, model = _byok_provider()
-
-    if provider:
-        _client = CopilotClient(mode="coding-agent")
-    elif github_token:
-        _client = CopilotClient(mode="coding-agent", github={"token": github_token})
-    else:
-        raise RuntimeError(
-            "Set FOUNDRY_PROJECT_ENDPOINT + AZURE_AI_MODEL_DEPLOYMENT_NAME "
-            "(BYOK Foundry model) or GITHUB_TOKEN (Copilot model)")
-    await _client.start()
-
-    common = dict(
-        permissions={"on_request": PermissionHandler.approve_all},
-        events={"streaming": True},
-        skills={"directories": [_skills_dir]},
-        system_message=_SYSTEM_MESSAGE,
-        working_directory=_workspace_root(),
-        model=model,
-    )
-    if provider:
-        # Route all inference to the Foundry provider instead of the Copilot API.
-        common["github"] = {"capi": {"enabled": False}}
-        common["inference"] = {
-            "providers": [provider],
-            "default_provider": _BYOK_PROVIDER_NAME,
-        }
-
-    try:
-        _session = await _client.resume_session(_session_id, **common)
-        logger.info("Resumed session: %s", _session_id)
-    except Exception:
-        _session = await _client.create_session(session_id=_session_id, **common)
-        logger.info("Created session: %s", _session_id)
-
-    event_logger = SessionEventLogger(_session_id)
-    if event_logger.enabled:
-        _session.on(event_logger)
+def _conversation_session_id(conversation_id: str) -> str:
+    """Stable Copilot session ID for a Microsoft 365 Copilot or Teams conversation."""
+    return "chat-" + hashlib.sha256(conversation_id.encode()).hexdigest()[:32]
 
 
-_turn_lock = asyncio.Lock()
+async def _get_client() -> CopilotClient:
+    global _client
+    async with _client_lock:
+        if _client is None:
+            if _byok_provider()[0]:
+                client = CopilotClient(mode="coding-agent")
+            elif token := os.environ.get("GITHUB_TOKEN"):
+                client = CopilotClient(mode="coding-agent", github={"token": token})
+            else:
+                raise RuntimeError(
+                    "Set FOUNDRY_PROJECT_ENDPOINT + AZURE_AI_MODEL_DEPLOYMENT_NAME "
+                    "(BYOK Foundry model) or GITHUB_TOKEN (Copilot model)")
+            await client.start()
+            _client = client
+        return _client
 
 
-async def _copilot_turn(input_text: str):
-    """Send one message to the Copilot session and yield its events until idle.
+async def _get_session(session_id: str, working_dir: str) -> _ChatSession:
+    """Resume a persisted Copilot session or create a new one, once per session ID."""
+    if chat := _sessions.get(session_id):
+        return chat
+    async with _sessions_lock:
+        if chat := _sessions.get(session_id):
+            return chat
+        client = await _get_client()
+        provider, model = _byok_provider()
+        common = dict(
+            permissions={"on_request": PermissionHandler.approve_all},
+            events={"streaming": True},
+            skills={"directories": [_skills_dir]},
+            system_message=_SYSTEM_MESSAGE,
+            working_directory=working_dir,
+            model=model,
+        )
+        if provider:
+            # Route all inference to the Foundry provider instead of the Copilot API.
+            common["github"] = {"capi": {"enabled": False}}
+            common["inference"] = {
+                "providers": [provider],
+                "default_provider": _BYOK_PROVIDER_NAME,
+            }
+        try:
+            session = await client.resume_session(session_id, **common)
+            logger.info("Resumed session: %s", session_id)
+        except Exception:
+            session = await client.create_session(session_id=session_id, **common)
+            logger.info("Created session: %s", session_id)
 
-    Turns are serialized so concurrent requests (any protocol) don't interleave
-    events on the shared session.
+        event_logger = SessionEventLogger(session_id)
+        if event_logger.enabled:
+            session.on(event_logger)
+        chat = _sessions[session_id] = _ChatSession(session_id, session, asyncio.Lock())
+        return chat
+
+
+async def _default_session() -> _ChatSession:
+    """The container's session, used by the invocations and responses protocols."""
+    if not os.environ.get("FOUNDRY_AGENT_SESSION_ID") and _DEFAULT_SESSION_ID not in _sessions:
+        logger.warning("FOUNDRY_AGENT_SESSION_ID not set, using: %s", _DEFAULT_SESSION_ID)
+    return await _get_session(_DEFAULT_SESSION_ID, _workspace_root())
+
+
+async def _copilot_turn(chat: _ChatSession, input_text: str):
+    """Send one message to a Copilot session and yield its events until idle.
+
+    Turns on a session are serialized so concurrent requests don't interleave
+    events on it.
     """
-    async with _turn_lock:
-        await _ensure_session()
+    async with chat.lock:
         queue: asyncio.Queue = asyncio.Queue()
 
         def on_event(event):
@@ -198,9 +230,9 @@ async def _copilot_turn(input_text: str):
             else:
                 queue.put_nowait(event)
 
-        unsubscribe = _session.on(on_event)
+        unsubscribe = chat.session.on(on_event)
         try:
-            await _session.send(input_text)
+            await chat.session.send(input_text)
             while True:
                 item = await queue.get()
                 if item is None:
@@ -215,17 +247,19 @@ async def _copilot_turn(input_text: str):
 async def _stream_response(invocation_id: str, input_text: str):
     """Invocations protocol: forward raw Copilot SDK session events as SSE."""
     try:
-        async for event in _copilot_turn(input_text):
+        chat = await _default_session()
+        async for event in _copilot_turn(chat, input_text):
             yield f"data: {json.dumps(event.to_dict())}\n\n".encode()
     except Exception as exc:
         yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n".encode()
-    yield f"event: done\ndata: {json.dumps({'invocation_id': invocation_id, 'session_id': _session_id})}\n\n".encode()
+    yield f"event: done\ndata: {json.dumps({'invocation_id': invocation_id, 'session_id': _DEFAULT_SESSION_ID})}\n\n".encode()
 
 
 async def _response_text(input_text: str):
     """Responses protocol: stream the assistant's messages as text."""
     first = True
-    async for event in _copilot_turn(input_text):
+    chat = await _default_session()
+    async for event in _copilot_turn(chat, input_text):
         if event.type == SessionEventType.ASSISTANT_MESSAGE:
             content = getattr(event.data, "content", None)
             if content:
@@ -280,6 +314,51 @@ async def handle_response(
     # The Copilot session keeps its own history, so only the new input is sent.
     input_text = (await context.get_input_text() or "").strip() or "Hello!"
     return TextResponse(context, request, text=_response_text(input_text))
+
+
+# ── Activity protocol (Microsoft 365 Copilot, Teams) ──────────────────────────
+# Each conversation gets its own Copilot session and working folder. Progress is
+# streamed as informative updates; see m365_progress.py.
+
+
+@app.agent_app.activity("message")
+async def on_activity_message(context, _state):
+    activity = context.activity
+    try:
+        text = (activity.remove_recipient_mention() or "").strip()
+    except Exception:
+        text = (activity.text or "").strip()
+    if not text:
+        return
+
+    conversation_id = getattr(activity.conversation, "id", None) or "unknown"
+    session_id = _conversation_session_id(conversation_id)
+    chat = await _get_session(session_id, _workspace_root(f"chats/{session_id[5:21]}"))
+    if chat.lock.locked():
+        await context.send_activity(
+            "I'm still working on your previous request. I'll reply here when it's done.")
+        return
+
+    logger.info("Activity turn started: session=%s channel=%s", session_id, activity.channel_id)
+    tracker = await stream_turn(context.streaming_response, _copilot_turn(chat, text))
+    logger.info("Activity turn finished: session=%s steps=%d error=%s",
+                session_id, len(tracker.steps), tracker.error)
+
+
+@app.agent_app.activity("conversationUpdate")
+async def on_activity_conversation_update(context, _state):
+    for member in context.activity.members_added or []:
+        if member.id != context.activity.recipient.id:
+            await context.send_activity(_WELCOME)
+
+
+@app.agent_app.error
+async def on_activity_error(context, error):
+    logger.error("Activity turn failed: %s", error, exc_info=error)
+    try:
+        await context.send_activity("Sorry, something went wrong. Please try again.")
+    except Exception:
+        logger.debug("Could not send the error message", exc_info=True)
 
 
 if __name__ == "__main__":

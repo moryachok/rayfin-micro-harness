@@ -74,6 +74,8 @@ class SessionEventLogger:
     def __init__(self, session_id: str | None):
         self._sid = (session_id or "")[:8]
         self._level = _configured_level()
+        if self._level is not None and logger.getEffectiveLevel() > self._level:
+            logger.setLevel(self._level)
         self._limit = _max_chars()
         self._tool_started: dict[str, tuple[str, float]] = {}
 

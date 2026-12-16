@@ -18,3 +18,8 @@ LICENSE
 docs/
 *.log
 .DS_Store
+tests/
+.pytest_cache/
+appPackage.zip
+.appPackage.zip.azd-generated
+TEAMS_APP_SETUP.md

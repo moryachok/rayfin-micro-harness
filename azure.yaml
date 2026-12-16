@@ -34,11 +34,15 @@ services:
         version: 2.0.0
       - protocol: responses
         version: 2.0.0
+      - protocol: activity
+        version: 2.0.0
     env:
       PYTHONNOUSERSITE: "1"
       AZURE_AI_MODEL_DEPLOYMENT_NAME: ${AZURE_AI_MODEL_DEPLOYMENT_NAME}
       FABRIC_WORKSPACE_ID: ${FABRIC_WORKSPACE_ID}
       SESSION_EVENT_LOG_LEVEL: INFO
+      M365_PROGRESS: steps
+      M365_STEP_SUMMARY: "true"
     container:
       resources:
         cpu: '1'

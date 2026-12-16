@@ -23,13 +23,14 @@ Package them together and publish once. A user asks in plain English for a dashb
 - [Setup](#setup)
 - [Deploy](#deploy)
 - [Use the agent](#use-the-agent)
+- [Progress in Microsoft 365 Copilot and Teams](#progress-in-microsoft-365-copilot-and-teams)
 - [Logs](#logs)
 - [Project structure](#project-structure)
 - [Limitations](#limitations)
 
 ## How it works
 
-The agent is a single container that Foundry runs as a hosted agent. A small Python server speaks Foundry's agent protocols (invocations and responses) and drives the Copilot SDK harness. The harness runs the agent loop on a Foundry model and uses its shell to call the Rayfin CLI and the Fabric tools.
+The agent is a single container that Foundry runs as a hosted agent. A small Python server speaks three Foundry agent protocols and drives the Copilot SDK harness: **activity** for Microsoft 365 Copilot and Teams, and **invocations** and **responses** for the Foundry playground and API clients. The harness runs the agent loop on a Foundry model and uses its shell to call the Rayfin CLI and the Fabric tools.
 
 ```mermaid
 flowchart LR
@@ -40,7 +41,7 @@ flowchart LR
     end
 
     subgraph Foundry["Microsoft Foundry: hosted agent sandbox"]
-        Server["Agent server<br/>(invocations + responses)"]
+        Server["Agent server<br/>(activity · invocations · responses)"]
         Harness["Microsoft Copilot SDK harness<br/>(agent loop, skills)"]
         Tools["Shell tools<br/>Rayfin CLI · Fabric CLI · fabric-cicd · Azure CLI"]
         Model[("Foundry model deployment")]
@@ -88,7 +89,7 @@ The token is set only in that command's environment. It isn't printed, stored, o
 | Component | Version | Notes |
 |-----------|---------|-------|
 | Microsoft Copilot SDK + runtime | `microsoft-copilot-sdk` 2.0.8 | Runtime pre-downloaded at build time; runs in-process |
-| Agent server | `azure-ai-agentserver-*` | Invocations and responses protocols on port 8088 |
+| Agent server | `azure-ai-agentserver-*` | Activity, invocations, and responses protocols on port 8088 |
 | Node.js + npm | 22 / 11 | npm 10 fails installing Rayfin template dependencies |
 | Rayfin CLI | `@microsoft/rayfin-cli` 2.1.0 | `rayfin` |
 | Fabric CLI | `ms-fabric-cli` 1.9.0 | `fab` |
@@ -237,7 +238,7 @@ After a code change, run `azd deploy rayfin-hosted-agent` again. Each deploy cre
 ## Use the agent
 
 - **Foundry playground.** Open the agent in the [Foundry portal](https://ai.azure.com) and chat with it. The **Log stream**, **Files**, and **Terminal** tabs show what it's doing inside its sandbox.
-- **Microsoft 365 Copilot and Teams.** Select **Publish** on the agent in the Foundry portal. Your Microsoft 365 admin may need to approve the agent before users see it.
+- **Microsoft 365 Copilot and Teams.** Select **Publish** > **Teams and Microsoft Copilot** on the agent in the [Foundry portal](https://ai.azure.com) ([docs](https://learn.microsoft.com/azure/foundry/agents/how-to/publish-copilot)). Publishing turns on the agent endpoint's Activity route and its Bot Service authorization. **Just you** is available right away; **People in your organization** needs approval from your Microsoft 365 admin. New agent versions reach Microsoft 365 automatically while the active version is **Always use latest**. Because the agent declares the Activity protocol, `azd deploy` also registers a free-tier Azure Bot and writes `TEAMS_APP_SETUP.md` and `appPackage.zip`, which you can sideload in Teams for a quick personal test.
 - **CLI.** `azd ai agent invoke rayfin-hosted-agent --protocol responses "<prompt>"`.
 
 Example prompts:
@@ -246,6 +247,46 @@ Example prompts:
 - *Create a landing page for our product launch and publish it to Fabric.*
 
 Each conversation runs in its own session with a persistent home folder, so later prompts in the same chat can refine the app and redeploy it.
+
+## Progress in Microsoft 365 Copilot and Teams
+
+Building and deploying an app takes a few minutes. Instead of a blank screen, the agent handles the Activity protocol natively and streams what the harness is doing ([m365_progress.py](m365_progress.py)):
+
+- **Live updates** appear under the user's message and are replaced as work progresses. They show the agent's narration (for example *"I'll scaffold the app, build it, and deploy it"*), each shell command's description (*"▶ Scaffold Rayfin project"*), files it creates or edits, skills it uses, and failures it recovers from.
+- **The final answer** ends with a numbered **Steps** list, so the trace stays visible after the live updates disappear.
+
+This model doesn't return reasoning summaries, so the agent's narration and actions are its visible reasoning. Narration between tool calls is shown as progress rather than streamed as answer text, because Teams stops showing live updates once answer text starts.
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant Channel as Microsoft 365 Copilot / Teams
+    participant Agent as rayfin-hosted-agent
+    participant Harness as Copilot SDK harness
+
+    User->>Channel: "Build a robot support dashboard and deploy it"
+    Channel->>Agent: Activity message
+    Agent-->>Channel: 🧠 Working on it…
+    Harness->>Agent: Narration + tool calls (session events)
+    Agent-->>Channel: 💬 I'll scaffold the app… · ▶ Scaffold Rayfin project
+    Agent-->>Channel: 📘 Using the rayfin-token skill
+    Agent-->>Channel: ▶ Deploy to Fabric
+    Harness->>Agent: Final message
+    Agent-->>Channel: Answer + **Steps** list
+```
+
+The channels limit how long a reply can stream, and the Microsoft 365 Agents SDK handles both limits:
+
+- **Teams** streams for up to 10 minutes.
+- **Microsoft 365 Copilot** streams for about 105 seconds. After that the agent posts *"Still working: <current step>"*, and then posts the answer when the turn finishes.
+
+If a user sends another message while a turn is running, the agent replies that it's still working on the previous request.
+
+| Environment variable | Default | Effect |
+|----------------------|---------|--------|
+| `M365_PROGRESS` | `steps` | `steps`: narration, actions, skills, and failures. `narration`: only narration and skills. `off`: no live updates. |
+| `M365_STEP_SUMMARY` | `true` | Append the **Steps** list to the answer |
+| `M365_MAX_STEPS` | `12` | Steps shown in that list; earlier steps are counted |
 
 ## Logs
 
@@ -266,10 +307,12 @@ Change them in [azure.yaml](azure.yaml), or in the playground's **Environment va
 .
 ├── azure.yaml                     # azd project: Foundry project, model deployment, hosted agent
 ├── Dockerfile                     # Python 3.13 + Node.js 22 + Rayfin, Fabric, and Azure CLIs
-├── main.py                        # Agent server and Copilot SDK session (BYOK Foundry model)
+├── main.py                        # Agent server, Activity handlers, Copilot SDK sessions (BYOK Foundry model)
+├── m365_progress.py               # Copilot session events → Microsoft 365 Copilot / Teams progress
 ├── event_log.py                   # Copilot session events → log stream
 ├── requirements.txt               # Agent server and Copilot SDK (pinned)
 ├── requirements-fabric-tools.txt  # fabric-cicd and Fabric CLI (pinned)
+├── tests/                         # Unit tests for the progress mapping (pytest)
 ├── skills/
 │   ├── rayfin-fabric/SKILL.md     # Tooling guide for the agent
 │   └── rayfin-token/              # Token handoff and rayfin up workflow
@@ -294,10 +337,14 @@ azd ai agent invoke rayfin-hosted-agent --local --protocol responses "Hello!"
 
 The Rayfin, Fabric, and Azure CLIs aren't installed by a local run; use the container for the full toolchain. For a local image build behind a package proxy, pass `--build-arg PIP_INDEX_URL=...` and `--build-arg NPM_CONFIG_REGISTRY=...` to `docker build`.
 
+To test the Activity path, follow [Test native Activity locally](https://learn.microsoft.com/azure/foundry/agents/how-to/run-hosted-agent-locally#test-native-activity) with the Microsoft 365 Agents Playground; the endpoint is `http://localhost:8088/activity/messages`. Run the unit tests with `python -m pytest tests`.
+
 ## Limitations
 
-- **Deploys as the agent, not the user.** Apps are created by the agent's identity, and only in workspaces where that identity is a Contributor. Deploying into each user's own workspace would require acting on the user's behalf (on-behalf-of), which isn't implemented.
-- **MCP clients.** The agent exposes Foundry's invocations and responses protocols. Clients such as Claude or ChatGPT need an MCP endpoint in front of the agent, which isn't included here.
+- **Deploys as the agent, not the user.** Apps are created by the agent's identity, and only in workspaces where that identity is a Contributor. Deploying into each user's own workspace would require acting on the user's behalf (on-behalf-of), which isn't implemented. Until then, consider publishing to **Just you** or selected users: anyone who can use the agent can deploy to its workspace.
+- **Shared tools.** The harness runs in `coding-agent` mode and approves its own tool calls. Each conversation gets its own session and folder, but Foundry's sandbox, not the agent, is the isolation boundary.
+- **Live updates show one line at a time.** Teams *plans* (expandable step lists) would show more, but they're a Teams public preview feature that isn't available through Foundry's Activity adapter yet.
+- **MCP clients.** Clients such as Claude or ChatGPT need an MCP endpoint in front of the agent, which isn't included here. MCP tool calls also can't show progress.
 - **Model.** The agent uses one Foundry model deployment (`AZURE_AI_MODEL_DEPLOYMENT_NAME`) through managed identity.
 
 ## License
