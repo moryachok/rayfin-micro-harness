@@ -1,0 +1,305 @@
+# Rayfin Micro-harness
+
+**A coding agent you can plug in anywhere: the Microsoft Copilot SDK harness and the Rayfin CLI packaged as a Microsoft Foundry hosted agent, so anyone can ask for a Fabric App in plain English and get it live in Fabric, with nothing to install.**
+
+On a customer call I was asked: *can our internal users vibe code Fabric apps straight from Microsoft 365 Copilot or Teams, with no complex setup and no coding agents on their laptops?*
+
+This repo is the answer. It takes a top-notch coding agent harness, adds the Rayfin CLI, and runs it as a pluggable cloud agent. I call this pattern a **Micro-harness**:
+
+- 🧠 **Microsoft Copilot SDK**: the same agent harness behind GitHub Copilot
+- ☁️ **Microsoft Foundry hosted agent**: isolated sandbox, managed scale, governance
+- 🛠️ **Rayfin CLI**: plan, build, and deploy Microsoft Fabric Apps
+
+Package them together and publish once. A user asks in plain English for a dashboard, and minutes later a live Fabric App is in their Fabric workspace. Users install nothing and set up no skills or MCP servers.
+
+![Architecture: agent clients connect to a Microsoft Foundry hosted agent running the Copilot harness and Rayfin CLI, which builds and deploys to Microsoft Fabric](docs/images/architecture.jpg)
+
+## Contents
+
+- [How it works](#how-it-works)
+- [Screenshots](#screenshots)
+- [Prerequisites](#prerequisites)
+- [Permissions](#permissions)
+- [Setup](#setup)
+- [Deploy](#deploy)
+- [Use the agent](#use-the-agent)
+- [Logs](#logs)
+- [Project structure](#project-structure)
+- [Limitations](#limitations)
+
+## How it works
+
+The agent is a single container that Foundry runs as a hosted agent. A small Python server speaks Foundry's agent protocols (invocations and responses) and drives the Copilot SDK harness. The harness runs the agent loop on a Foundry model and uses its shell to call the Rayfin CLI and the Fabric tools.
+
+```mermaid
+flowchart LR
+    subgraph Clients["AI clients"]
+        M365["Microsoft 365 Copilot"]
+        Teams["Microsoft Teams"]
+        Playground["Foundry playground"]
+    end
+
+    subgraph Foundry["Microsoft Foundry: hosted agent sandbox"]
+        Server["Agent server<br/>(invocations + responses)"]
+        Harness["Microsoft Copilot SDK harness<br/>(agent loop, skills)"]
+        Tools["Shell tools<br/>Rayfin CLI · Fabric CLI · fabric-cicd · Azure CLI"]
+        Model[("Foundry model deployment")]
+        Server --> Harness
+        Harness --> Tools
+        Harness -- "managed identity" --> Model
+    end
+
+    subgraph Fabric["Microsoft Fabric"]
+        Workspace["Workspace"]
+        App["Fabric App"]
+        Workspace --> App
+    end
+
+    Clients --> Server
+    Tools -- "rayfin up<br/>(Fabric API token)" --> Workspace
+```
+
+The agent never signs in interactively. When it deploys, it gets a short-lived Fabric API token from its own managed identity and passes it to Rayfin for that one command:
+
+```mermaid
+sequenceDiagram
+    actor User
+    participant Client as AI client
+    participant Agent as rayfin-hosted-agent
+    participant Entra as Microsoft Entra ID
+    participant Fabric as Microsoft Fabric
+
+    User->>Client: "Build a robot support dashboard"
+    Client->>Agent: Prompt (responses / invocations)
+    Agent->>Agent: Plan, rayfin init, build, test
+    Agent->>Entra: Get token for api.fabric.microsoft.com (managed identity)
+    Entra-->>Agent: Short-lived access token
+    Agent->>Fabric: rayfin up --dry-run (RAYFIN_TOKEN)
+    Agent->>Fabric: Check capacity and item name
+    Agent->>Fabric: rayfin up (RAYFIN_TOKEN)
+    Fabric-->>Agent: Fabric App item
+    Agent-->>Client: Link to the live app
+```
+
+The token is set only in that command's environment. It isn't printed, stored, or exported into the shell. See [skills/rayfin-token/SKILL.md](skills/rayfin-token/SKILL.md).
+
+### What's in the container
+
+| Component | Version | Notes |
+|-----------|---------|-------|
+| Microsoft Copilot SDK + runtime | `microsoft-copilot-sdk` 2.0.8 | Runtime pre-downloaded at build time; runs in-process |
+| Agent server | `azure-ai-agentserver-*` | Invocations and responses protocols on port 8088 |
+| Node.js + npm | 22 / 11 | npm 10 fails installing Rayfin template dependencies |
+| Rayfin CLI | `@microsoft/rayfin-cli` 2.1.0 | `rayfin` |
+| Fabric CLI | `ms-fabric-cli` 1.9.0 | `fab` |
+| fabric-cicd | 1.5.0 | `import fabric_cicd` |
+| Azure CLI | 2.94.1 | `az`, in its own virtual environment |
+
+The agent server runs from its own Python virtual environment (`/opt/agent-venv`), so packages the agent installs from its shell can't break it. The Fabric tools are in the system Python, which is what the agent's shell uses.
+
+Two skills teach the agent how to use the tools:
+
+- [rayfin-fabric](skills/rayfin-fabric/SKILL.md): which tools are installed and how to use them safely.
+- [rayfin-token](skills/rayfin-token/SKILL.md): how to get a Fabric token and run `rayfin up` (dry run, workspace check, deploy, verify).
+
+## Screenshots
+
+**Foundry playground.** One prompt builds a landing page and deploys it to a Fabric workspace. The **Log stream** shows each model call, tool call, and result.
+
+![Foundry playground: the agent builds a landing page and deploys it to Fabric, with the session's events in the log stream](docs/images/foundry-playground.png)
+
+**Microsoft 365 Copilot.** The same agent, published from Foundry and available to users in Microsoft 365 Copilot.
+
+![rayfin-hosted-agent available as an agent in Microsoft 365 Copilot](docs/images/m365-copilot.png)
+
+## Prerequisites
+
+- An Azure subscription. You can use an existing Microsoft Foundry project, or let `azd` create one.
+- A Microsoft Fabric workspace on a Fabric capacity (including trial capacity), where the agent will deploy apps.
+- [Azure CLI](https://learn.microsoft.com/cli/azure/install-azure-cli).
+- [Azure Developer CLI (azd)](https://learn.microsoft.com/azure/developer/azure-developer-cli/install-azd) 1.27.1 or later, with the agents extension:
+  ```bash
+  azd extension install azure.ai.agents
+  ```
+- A Foundry model deployment. [azure.yaml](azure.yaml) declares `gpt-6.2-sol`; change `services.ai-project.deployments` to a model available in your region.
+- Docker is **not** required. The image builds remotely in Azure Container Registry.
+
+## Permissions
+
+### You (the person deploying)
+
+| Scope | What you need |
+|-------|---------------|
+| Azure subscription or resource group | Permission to create resources, if `azd provision` creates the Foundry project or the container registry (for example **Contributor**) |
+| Foundry project | Permission to create agents (for example **Foundry User** or **Foundry Project Manager**) |
+| Container registry | Permission to push and build images (for example **Contributor** on the registry) |
+| Foundry account | Permission to grant roles to the agent's identity (**Owner**, **User Access Administrator**, or **Role Based Access Control Administrator**) |
+| Fabric workspace | **Admin** or **Member**, to add the agent's identity to the workspace |
+
+### The agent's identity
+
+Every hosted agent gets its own managed identity when it's first deployed. Its model calls and Fabric deployments fail until it has these roles:
+
+| Role | Scope | Why |
+|------|-------|-----|
+| **Cognitive Services OpenAI User** | Foundry account | Call the model deployment |
+| **Foundry User** | Foundry project | Project-scoped Foundry access |
+| **Contributor** | Fabric workspace | Create and update Fabric App items with `rayfin up` |
+
+[Deploy](#deploy) shows the commands to grant them.
+
+### Fabric tenant settings
+
+A Fabric admin must enable **Service principals can call Fabric public APIs** (under [Developer settings](https://learn.microsoft.com/fabric/admin/service-admin-portal-developer) in the Fabric admin portal), either for the whole organization or for a security group that contains the agent's identity. Without it, Fabric API calls from the agent fail with HTTP 401.
+
+## Setup
+
+1. Clone the repo and sign in:
+
+   ```bash
+   git clone https://github.com/moryachok/rayfin-micro-harness.git
+   cd rayfin-micro-harness
+
+   az login
+   azd auth login
+   ```
+
+2. Create an azd environment, and set the subscription, region, and the default Fabric workspace for deployments:
+
+   ```bash
+   azd env new rayfin
+   azd env set AZURE_SUBSCRIPTION_ID "<subscription-id>"
+   azd env set AZURE_LOCATION "<region>"
+   azd env set FABRIC_WORKSPACE_ID "<fabric-workspace-id>"
+   ```
+
+   The workspace ID is the GUID after `/groups/` in the workspace URL: `https://app.fabric.microsoft.com/groups/<workspace-id>/...`.
+
+3. Choose a Foundry project.
+
+   **New project.** `azd provision` creates the Foundry project, the model deployment, and a container registry:
+
+   ```bash
+   azd provision
+   ```
+
+   **Existing project.** Connect it by its ARM resource ID, then provision. Provisioning creates only a container registry and its project connection:
+
+   ```bash
+   azd ai project add --project-id "/subscriptions/<sub>/resourceGroups/<rg>/providers/Microsoft.CognitiveServices/accounts/<account>/projects/<project>"
+   azd env set AZURE_AI_MODEL_DEPLOYMENT_NAME "<existing-model-deployment-name>"
+   azd provision
+   ```
+
+   `azd ai project add` also writes the project endpoint into `azure.yaml`. Don't commit that change if you share the repo.
+
+   To reuse an existing container registry instead of creating one, set `AZURE_CONTAINER_REGISTRY_NAME`, `AZURE_CONTAINER_REGISTRY_ENDPOINT`, and `AZURE_CONTAINER_REGISTRY_RESOURCE_ID` with `azd env set`. Skip `azd provision`, and run deploys with `AZD_ALPHA_ENABLE_FOUNDRY_ACR_REUSE=true`. The project needs a connection to that registry.
+
+## Deploy
+
+1. Build the image in Azure Container Registry and create the agent version:
+
+   ```bash
+   azd deploy rayfin-hosted-agent
+   ```
+
+2. On the first deploy only, grant the agent's identity its roles:
+
+   ```bash
+   PRINCIPAL=$(azd env get-value AGENT_RAYFIN_HOSTED_AGENT_INSTANCE_IDENTITY_PRINCIPAL_ID)
+   PROJECT_ID=$(azd env get-value AZURE_AI_PROJECT_ID)
+   ACCOUNT_ID=${PROJECT_ID%/projects/*}
+   WORKSPACE_ID=$(azd env get-value FABRIC_WORKSPACE_ID)
+
+   az role assignment create --assignee-object-id "$PRINCIPAL" --assignee-principal-type ServicePrincipal \
+     --role "Cognitive Services OpenAI User" --scope "$ACCOUNT_ID"
+   az role assignment create --assignee-object-id "$PRINCIPAL" --assignee-principal-type ServicePrincipal \
+     --role "Foundry User" --scope "$PROJECT_ID"
+
+   az rest --method post --resource https://api.fabric.microsoft.com \
+     --url "https://api.fabric.microsoft.com/v1/workspaces/$WORKSPACE_ID/roleAssignments" \
+     --body "{\"principal\": {\"id\": \"$PRINCIPAL\", \"type\": \"ServicePrincipal\"}, \"role\": \"Contributor\"}"
+   ```
+
+   Instead of the last command, you can add the identity in Fabric: open the workspace, select **Manage access**, and add `<account>-<project>-rayfin-hosted-agent-AgentIdentity` as **Contributor**.
+
+3. Smoke test the agent:
+
+   ```bash
+   azd ai agent invoke rayfin-hosted-agent --protocol responses --new-session \
+     "Run rayfin --version and fab --version, then reply in one sentence."
+   ```
+
+   New role assignments can take up to about 10 minutes to apply. Until then you may see `Authentication failed ... (HTTP 401)`. Sessions that started before the roles applied keep failing, because they hold an older token. Use `--new-session`, or start a new chat in the playground.
+
+After a code change, run `azd deploy rayfin-hosted-agent` again. Each deploy creates a new agent version; the role assignments carry over.
+
+## Use the agent
+
+- **Foundry playground.** Open the agent in the [Foundry portal](https://ai.azure.com) and chat with it. The **Log stream**, **Files**, and **Terminal** tabs show what it's doing inside its sandbox.
+- **Microsoft 365 Copilot and Teams.** Select **Publish** on the agent in the Foundry portal. Your Microsoft 365 admin may need to approve the agent before users see it.
+- **CLI.** `azd ai agent invoke rayfin-hosted-agent --protocol responses "<prompt>"`.
+
+Example prompts:
+
+- *Build a static, futuristic robots customer support dashboard and deploy it to my Fabric workspace.*
+- *Create a landing page for our product launch and publish it to Fabric.*
+
+Each conversation runs in its own session with a persistent home folder, so later prompts in the same chat can refine the app and redeploy it.
+
+## Logs
+
+The in-process Copilot runtime doesn't write its own logs to the container output. [event_log.py](event_log.py) fills that gap: it writes the Copilot SDK session events to the log stream, one line per event. That covers user and assistant messages, model calls, token usage, tool calls with arguments, results, and durations, skills, sub-agents, and errors. Bearer tokens and JWTs are redacted.
+
+| Environment variable | Default | Effect |
+|----------------------|---------|--------|
+| `SESSION_EVENT_LOG_LEVEL` | `INFO` | `DEBUG` logs every non-streaming event, including live shell output. `OFF` disables event logging. |
+| `SESSION_EVENT_LOG_MAX_CHARS` | `500` | Truncates logged text |
+
+Change them in [azure.yaml](azure.yaml), or in the playground's **Environment variables** panel.
+
+> Environment variables that start with `AGENT_` or `FOUNDRY_` are reserved by the platform, and deploys that set them are rejected.
+
+## Project structure
+
+```text
+.
+├── azure.yaml                     # azd project: Foundry project, model deployment, hosted agent
+├── Dockerfile                     # Python 3.13 + Node.js 22 + Rayfin, Fabric, and Azure CLIs
+├── main.py                        # Agent server and Copilot SDK session (BYOK Foundry model)
+├── event_log.py                   # Copilot session events → log stream
+├── requirements.txt               # Agent server and Copilot SDK (pinned)
+├── requirements-fabric-tools.txt  # fabric-cicd and Fabric CLI (pinned)
+├── skills/
+│   ├── rayfin-fabric/SKILL.md     # Tooling guide for the agent
+│   └── rayfin-token/              # Token handoff and rayfin up workflow
+│       ├── SKILL.md
+│       └── scripts/
+│           ├── with_fabric_token.py   # Run a command with RAYFIN_TOKEN set
+│           └── check_workspace.py     # Check capacity and item name; verify after deploy
+└── docs/images/                   # Diagrams and screenshots
+```
+
+## Run locally (optional)
+
+You can run the agent server on your machine. It uses your own Azure sign-in, which needs the same model roles as the agent identity.
+
+```bash
+uv venv --python 3.13 .venv && source .venv/bin/activate && python -m pip install uv
+cp .env.example .env   # set FOUNDRY_PROJECT_ENDPOINT and AZURE_AI_MODEL_DEPLOYMENT_NAME
+azd ai agent run rayfin-hosted-agent --no-client
+# in another terminal
+azd ai agent invoke rayfin-hosted-agent --local --protocol responses "Hello!"
+```
+
+The Rayfin, Fabric, and Azure CLIs aren't installed by a local run; use the container for the full toolchain. For a local image build behind a package proxy, pass `--build-arg PIP_INDEX_URL=...` and `--build-arg NPM_CONFIG_REGISTRY=...` to `docker build`.
+
+## Limitations
+
+- **Deploys as the agent, not the user.** Apps are created by the agent's identity, and only in workspaces where that identity is a Contributor. Deploying into each user's own workspace would require acting on the user's behalf (on-behalf-of), which isn't implemented.
+- **MCP clients.** The agent exposes Foundry's invocations and responses protocols. Clients such as Claude or ChatGPT need an MCP endpoint in front of the agent, which isn't included here.
+- **Model.** The agent uses one Foundry model deployment (`AZURE_AI_MODEL_DEPLOYMENT_NAME`) through managed identity.
+
+## License
+
+[MIT](LICENSE)

@@ -1,0 +1,7 @@
+.workspace/
+.venv/
+.env
+__pycache__/
+.azure/
+.git/
+docs/

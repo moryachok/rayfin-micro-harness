@@ -1,0 +1,18 @@
+# Local configuration and secrets
+.env
+.azure/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+
+# Local agent runs
+.workspace/
+*.log
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
