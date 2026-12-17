@@ -33,14 +33,15 @@ from azure.ai.agentserver.invocations import InvocationAgentServerHost
 from azure.ai.agentserver.responses import (
     CreateResponse,
     ResponseContext,
+    ResponseEventStream,
     ResponsesAgentServerHost,
-    TextResponse,
 )
 from copilot import CopilotClient, NamedProviderConfig, PermissionHandler
 from copilot.session_events import SessionEventType
 
 from event_log import SessionEventLogger
 from m365_progress import stream_turn
+from responses_progress import response_events
 from toolbox_proxy import ToolboxProxy
 
 load_dotenv(override=False)
@@ -314,18 +315,17 @@ async def _stream_response(invocation_id: str, input_text: str, call_id: str | N
     yield f"event: done\ndata: {json.dumps({'invocation_id': invocation_id, 'session_id': _DEFAULT_SESSION_ID})}\n\n".encode()
 
 
-async def _response_text(input_text: str, call_id: str | None):
-    """Responses protocol: stream the assistant's messages as text."""
-    first = True
-    chat = await _default_session(call_id)
-    async for event in _copilot_turn(chat, input_text, call_id):
-        if event.type == SessionEventType.ASSISTANT_MESSAGE:
-            content = getattr(event.data, "content", None)
-            if content:
-                yield content if first else f"\n\n{content}"
-                first = False
-    if first:
-        yield "(no response)"
+async def _response_stream(request: CreateResponse, context: ResponseContext, input_text: str,
+                           call_id: str | None):
+    """Responses protocol: stream progress as a reasoning summary, then the answer."""
+    async def turn():
+        chat = await _default_session(call_id)
+        async for event in _copilot_turn(chat, input_text, call_id):
+            yield event
+
+    stream = ResponseEventStream(response_id=context.response_id, request=request)
+    async for event in response_events(stream, turn()):
+        yield event
 
 
 def _extract_input(body: bytes) -> str:
@@ -372,7 +372,7 @@ async def handle_response(
 ):
     # The Copilot session keeps its own history, so only the new input is sent.
     input_text = (await context.get_input_text() or "").strip() or "Hello!"
-    return TextResponse(context, request, text=_response_text(input_text, _current_call_id()))
+    return _response_stream(request, context, input_text, _current_call_id())
 
 
 # ── Activity protocol (Microsoft 365 Copilot, Teams) ──────────────────────────

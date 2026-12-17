@@ -67,6 +67,7 @@ services:
       SESSION_EVENT_LOG_LEVEL: INFO
       M365_PROGRESS: steps
       M365_STEP_SUMMARY: "true"
+      RESPONSES_PROGRESS: reasoning
     container:
       resources:
         cpu: '1'

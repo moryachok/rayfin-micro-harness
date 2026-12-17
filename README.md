@@ -24,6 +24,7 @@ Package them together and publish once. A user asks in plain English for a dashb
 - [Deploy](#deploy)
 - [Use the agent](#use-the-agent)
 - [Progress in Microsoft 365 Copilot and Teams](#progress-in-microsoft-365-copilot-and-teams)
+- [Progress in the Foundry playground](#progress-in-the-foundry-playground)
 - [Logs](#logs)
 - [Project structure](#project-structure)
 - [Limitations](#limitations)
@@ -321,6 +322,19 @@ If a user sends another message while a turn is running, the agent replies that 
 | `M365_STEP_SUMMARY` | `true` | Append the **Steps** list to the answer |
 | `M365_MAX_STEPS` | `12` | Steps shown in that list; earlier steps are counted |
 
+## Progress in the Foundry playground
+
+The playground and other clients use the Responses protocol. There the agent streams the same steps as a Responses API **reasoning item** ([responses_progress.py](responses_progress.py)). The summary starts with *"🧠 Working on it…"* as soon as the request arrives, gains one part per step while the agent works (narration, commands, files, skills, Work IQ calls, failures), and the final answer follows as a normal message.
+
+| Event | When |
+|-------|------|
+| `response.output_item.added` (`reasoning`) | Right away |
+| `response.reasoning_summary_part.added` / `response.reasoning_summary_text.delta` / `.done` | Each step |
+| `response.output_item.done` (`reasoning`) | When the agent finishes |
+| `response.output_item.added` … `.done` (`message`) | The answer |
+
+Set `RESPONSES_PROGRESS=off` to send only the answer. `M365_PROGRESS=narration` also applies here and limits the steps to the agent's narration and skills.
+
 ## Logs
 
 The in-process Copilot runtime doesn't write its own logs to the container output. [event_log.py](event_log.py) fills that gap: it writes the Copilot SDK session events to the log stream, one line per event. That covers user and assistant messages, model calls, token usage, tool calls with arguments, results, and durations, skills, sub-agents, and errors. Bearer tokens and JWTs are redacted.
@@ -342,11 +356,12 @@ Change them in [azure.yaml](azure.yaml), or in the playground's **Environment va
 ├── Dockerfile                     # Python 3.13 + Node.js 22 + Rayfin, Fabric, and Azure CLIs
 ├── main.py                        # Agent server, Activity handlers, Copilot SDK sessions (BYOK Foundry model)
 ├── m365_progress.py               # Copilot session events → Microsoft 365 Copilot / Teams progress
+├── responses_progress.py          # Copilot session events → Responses reasoning summary (playground)
 ├── event_log.py                   # Copilot session events → log stream
 ├── toolbox_proxy.py               # Local MCP proxy: toolbox token + per-request user call ID
 ├── requirements.txt               # Agent server and Copilot SDK (pinned)
 ├── requirements-fabric-tools.txt  # fabric-cicd and Fabric CLI (pinned)
-├── tests/                         # Unit tests for the progress mapping (pytest)
+├── tests/                         # Unit tests for the progress streams (pytest)
 ├── skills/
 │   ├── rayfin-fabric/SKILL.md     # Tooling guide for the agent
 │   └── rayfin-token/              # Token handoff and rayfin up workflow
