@@ -28,6 +28,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse, Response, StreamingResponse
 
 from azure.ai.agentserver.activity import ActivityAgentServerHost
+from azure.ai.agentserver.core import get_request_context
 from azure.ai.agentserver.invocations import InvocationAgentServerHost
 from azure.ai.agentserver.responses import (
     CreateResponse,
@@ -40,6 +41,7 @@ from copilot.session_events import SessionEventType
 
 from event_log import SessionEventLogger
 from m365_progress import stream_turn
+from toolbox_proxy import ToolboxProxy
 
 load_dotenv(override=False)
 
@@ -94,6 +96,13 @@ _SYSTEM_MESSAGE = {
                     f" The default Fabric workspace ID for deployments is "
                     f"{os.environ['FABRIC_WORKSPACE_ID']} (also in $FABRIC_WORKSPACE_ID)."
                     if os.environ.get("FABRIC_WORKSPACE_ID") else ""
+                )
+                + (
+                    " Tools whose names start with `workiq___` use Work IQ to read the "
+                    "user's Microsoft 365 work data (mail, meetings, files, chats, people) "
+                    "as the signed-in user. Use them when a request depends on the user's "
+                    "work context, for example to gather requirements or real data for an app."
+                    if os.environ.get("TOOLBOX_NAME") or os.environ.get("TOOLBOX_ENDPOINT") else ""
                 )
             ),
         },
@@ -168,7 +177,48 @@ async def _get_client() -> CopilotClient:
         return _client
 
 
-async def _get_session(session_id: str, working_dir: str) -> _ChatSession:
+def _toolbox_endpoint() -> str:
+    """Toolbox MCP endpoint from TOOLBOX_ENDPOINT, or the default version of TOOLBOX_NAME."""
+    if endpoint := os.environ.get("TOOLBOX_ENDPOINT", "").strip():
+        return endpoint if "api-version=" in endpoint else endpoint + (
+            "&" if "?" in endpoint else "?") + "api-version=v1"
+    name = os.environ.get("TOOLBOX_NAME", "").strip()
+    project = os.environ.get("FOUNDRY_PROJECT_ENDPOINT", "").strip().rstrip("/")
+    return f"{project}/toolboxes/{name}/mcp?api-version=v1" if name and project else ""
+
+
+_toolbox_proxy: ToolboxProxy | None = None
+_toolbox_proxy_lock = asyncio.Lock()
+
+
+async def _get_toolbox_proxy() -> ToolboxProxy | None:
+    global _toolbox_proxy
+    endpoint = _toolbox_endpoint()
+    if not endpoint:
+        return None
+    async with _toolbox_proxy_lock:
+        if _toolbox_proxy is None:
+            proxy = ToolboxProxy(endpoint)
+            await proxy.start()
+            _toolbox_proxy = proxy
+        return _toolbox_proxy
+
+
+def _toolbox_tools() -> list[str]:
+    """Toolbox tools the agent may call (TOOLBOX_TOOLS, comma-separated; default all)."""
+    tools = [t.strip() for t in os.environ.get("TOOLBOX_TOOLS", "*").split(",") if t.strip()]
+    return tools or ["*"]
+
+
+def _current_call_id() -> str | None:
+    """The inbound request's x-agent-foundry-call-id; the toolbox resolves the user from it."""
+    try:
+        return get_request_context().call_id
+    except Exception:
+        return None
+
+
+async def _get_session(session_id: str, working_dir: str, call_id: str | None = None) -> _ChatSession:
     """Resume a persisted Copilot session or create a new one, once per session ID."""
     if chat := _sessions.get(session_id):
         return chat
@@ -185,6 +235,12 @@ async def _get_session(session_id: str, working_dir: str) -> _ChatSession:
             working_directory=working_dir,
             model=model,
         )
+        if proxy := await _get_toolbox_proxy():
+            # The session lists the toolbox's tools on start, so set the call ID first.
+            proxy.set_call_id(session_id, call_id)
+            common["mcp"] = {"servers": {"toolbox": {
+                "type": "http", "url": proxy.url_for(session_id), "tools": _toolbox_tools(),
+            }}}
         if provider:
             # Route all inference to the Foundry provider instead of the Copilot API.
             common["github"] = {"capi": {"enabled": False}}
@@ -206,20 +262,23 @@ async def _get_session(session_id: str, working_dir: str) -> _ChatSession:
         return chat
 
 
-async def _default_session() -> _ChatSession:
+async def _default_session(call_id: str | None = None) -> _ChatSession:
     """The container's session, used by the invocations and responses protocols."""
     if not os.environ.get("FOUNDRY_AGENT_SESSION_ID") and _DEFAULT_SESSION_ID not in _sessions:
         logger.warning("FOUNDRY_AGENT_SESSION_ID not set, using: %s", _DEFAULT_SESSION_ID)
-    return await _get_session(_DEFAULT_SESSION_ID, _workspace_root())
+    return await _get_session(_DEFAULT_SESSION_ID, _workspace_root(), call_id)
 
 
-async def _copilot_turn(chat: _ChatSession, input_text: str):
+async def _copilot_turn(chat: _ChatSession, input_text: str, call_id: str | None = None):
     """Send one message to a Copilot session and yield its events until idle.
 
     Turns on a session are serialized so concurrent requests don't interleave
-    events on it.
+    events on it. ``call_id`` is the turn's inbound request call ID; toolbox calls
+    made during the turn carry it so user-identity tools run as the caller.
     """
     async with chat.lock:
+        if _toolbox_proxy is not None:
+            _toolbox_proxy.set_call_id(chat.session_id, call_id)
         queue: asyncio.Queue = asyncio.Queue()
 
         def on_event(event):
@@ -244,22 +303,22 @@ async def _copilot_turn(chat: _ChatSession, input_text: str):
             unsubscribe()
 
 
-async def _stream_response(invocation_id: str, input_text: str):
+async def _stream_response(invocation_id: str, input_text: str, call_id: str | None):
     """Invocations protocol: forward raw Copilot SDK session events as SSE."""
     try:
-        chat = await _default_session()
-        async for event in _copilot_turn(chat, input_text):
+        chat = await _default_session(call_id)
+        async for event in _copilot_turn(chat, input_text, call_id):
             yield f"data: {json.dumps(event.to_dict())}\n\n".encode()
     except Exception as exc:
         yield f"data: {json.dumps({'type': 'error', 'message': str(exc)})}\n\n".encode()
     yield f"event: done\ndata: {json.dumps({'invocation_id': invocation_id, 'session_id': _DEFAULT_SESSION_ID})}\n\n".encode()
 
 
-async def _response_text(input_text: str):
+async def _response_text(input_text: str, call_id: str | None):
     """Responses protocol: stream the assistant's messages as text."""
     first = True
-    chat = await _default_session()
-    async for event in _copilot_turn(chat, input_text):
+    chat = await _default_session(call_id)
+    async for event in _copilot_turn(chat, input_text, call_id):
         if event.type == SessionEventType.ASSISTANT_MESSAGE:
             content = getattr(event.data, "content", None)
             if content:
@@ -299,7 +358,7 @@ async def handle_invoke(request: Request) -> Response:
             },
         )
     return StreamingResponse(
-        _stream_response(request.state.invocation_id, input_text),
+        _stream_response(request.state.invocation_id, input_text, _current_call_id()),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "Connection": "keep-alive"},
     )
@@ -313,7 +372,7 @@ async def handle_response(
 ):
     # The Copilot session keeps its own history, so only the new input is sent.
     input_text = (await context.get_input_text() or "").strip() or "Hello!"
-    return TextResponse(context, request, text=_response_text(input_text))
+    return TextResponse(context, request, text=_response_text(input_text, _current_call_id()))
 
 
 # ── Activity protocol (Microsoft 365 Copilot, Teams) ──────────────────────────
@@ -333,14 +392,15 @@ async def on_activity_message(context, _state):
 
     conversation_id = getattr(activity.conversation, "id", None) or "unknown"
     session_id = _conversation_session_id(conversation_id)
-    chat = await _get_session(session_id, _workspace_root(f"chats/{session_id[5:21]}"))
+    call_id = _current_call_id()
+    chat = await _get_session(session_id, _workspace_root(f"chats/{session_id[5:21]}"), call_id)
     if chat.lock.locked():
         await context.send_activity(
             "I'm still working on your previous request. I'll reply here when it's done.")
         return
 
     logger.info("Activity turn started: session=%s channel=%s", session_id, activity.channel_id)
-    tracker = await stream_turn(context.streaming_response, _copilot_turn(chat, text))
+    tracker = await stream_turn(context.streaming_response, _copilot_turn(chat, text, call_id))
     logger.info("Activity turn finished: session=%s steps=%d error=%s",
                 session_id, len(tracker.steps), tracker.error)
 

@@ -46,6 +46,15 @@ def test_narration_mode_shows_only_narration_and_skills(monkeypatch):
     assert updates == ["💬 Checking the workspace.", "📘 Using the rayfin-token skill"]
 
 
+def test_toolbox_tool_shows_server_label_and_question():
+    tracker = ProgressTracker()
+    update = tracker.handle(_event(
+        SessionEventType.TOOL_EXECUTION_START, tool_call_id="1", tool_name="toolbox-workiq___ask",
+        mcp_server_name="toolbox", mcp_tool_name="workiq___ask",
+        arguments={"question": "What are my meetings today?"}))
+    assert update == "🔧 workiq: ask: What are my meetings today?"
+
+
 def test_steps_summary_is_capped_and_secrets_are_redacted(monkeypatch):
     monkeypatch.setenv("M365_MAX_STEPS", "2")
     tracker = ProgressTracker()

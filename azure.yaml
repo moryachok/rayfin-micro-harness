@@ -17,6 +17,26 @@ services:
         sku:
           name: GlobalStandard
           capacity: 10
+  workiq-mcp-conn:
+    host: azure.ai.connection
+    uses:
+      - ai-project
+    category: RemoteTool
+    target: https://workiq.svc.cloud.microsoft/mcp
+    authType: UserEntraToken
+    audience: fdcc1f02-fc51-4226-8753-f668596af7f7
+  rayfin-tools:
+    host: azure.ai.toolbox
+    uses:
+      - ai-project
+      - workiq-mcp-conn
+    description: Tools for rayfin-hosted-agent, exposed through one MCP endpoint.
+    tools:
+      - type: mcp
+        server_label: workiq
+        project_connection_id: workiq-mcp-conn
+        server_url: https://workiq.svc.cloud.microsoft/mcp
+        require_approval: never
   rayfin-hosted-agent:
     host: azure.ai.agent
     project: .
@@ -26,6 +46,7 @@ services:
       remoteBuild: true
     uses:
       - ai-project
+      - rayfin-tools
     kind: hosted
     name: rayfin-hosted-agent
     description: A hosted agent that runs the Microsoft Copilot harness (microsoft-copilot-sdk) on a Foundry model, with the Rayfin CLI, Fabric CLI (fab), and fabric-cicd installed in its container.
@@ -40,6 +61,9 @@ services:
       PYTHONNOUSERSITE: "1"
       AZURE_AI_MODEL_DEPLOYMENT_NAME: ${AZURE_AI_MODEL_DEPLOYMENT_NAME}
       FABRIC_WORKSPACE_ID: ${FABRIC_WORKSPACE_ID}
+      TOOLBOX_NAME: rayfin-tools
+      # Read-only Work IQ tools; the agent approves its own tool calls, so write tools stay off.
+      TOOLBOX_TOOLS: workiq___ask,workiq___retrieve,workiq___search_paths,workiq___get_schema,workiq___fetch,workiq___fetch_blob,workiq___list_agents,workiq___call_function
       SESSION_EVENT_LOG_LEVEL: INFO
       M365_PROGRESS: steps
       M365_STEP_SUMMARY: "true"

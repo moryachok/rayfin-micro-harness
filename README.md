@@ -45,10 +45,15 @@ flowchart LR
         Harness["Microsoft Copilot SDK harness<br/>(agent loop, skills)"]
         Tools["Shell tools<br/>Rayfin CLI · Fabric CLI · fabric-cicd · Azure CLI"]
         Model[("Foundry model deployment")]
+        Toolbox["Foundry toolbox: rayfin-tools<br/>(Work IQ MCP)"]
         Server --> Harness
         Harness --> Tools
         Harness -- "managed identity" --> Model
+        Harness -- "MCP + user call ID" --> Toolbox
     end
+
+    WorkIQ["Microsoft 365 via Work IQ<br/>(as the signed-in user)"]
+    Toolbox --> WorkIQ
 
     subgraph Fabric["Microsoft Fabric"]
         Workspace["Workspace"]
@@ -103,6 +108,19 @@ Two skills teach the agent how to use the tools:
 - [rayfin-fabric](skills/rayfin-fabric/SKILL.md): which tools are installed and how to use them safely.
 - [rayfin-token](skills/rayfin-token/SKILL.md): how to get a Fabric token and run `rayfin up` (dry run, workspace check, deploy, verify).
 
+### Work IQ (Microsoft 365 context)
+
+The agent also uses the Foundry toolbox `rayfin-tools`, which exposes the [Work IQ MCP server](https://learn.microsoft.com/azure/foundry/agents/how-to/tools/work-iq) (`https://workiq.svc.cloud.microsoft/mcp`). With it, the agent can read the user's mail, meetings, files, chats, and people, for example to gather requirements or real data for an app.
+
+Work IQ runs as the **signed-in user** and honors their Microsoft 365 permissions; it doesn't accept app-only tokens. The connection `workiq-mcp-conn` uses the `UserEntraToken` auth type, and the agent identifies the user to the toolbox like this:
+
+- The Copilot SDK connects to a local proxy ([toolbox_proxy.py](toolbox_proxy.py)) on `127.0.0.1`, one URL per session.
+- The proxy forwards each MCP request to the toolbox with a fresh token for the agent's identity and the current request's `x-agent-foundry-call-id`. The toolbox resolves the end user from that call ID and passes the user's identity to Work IQ.
+
+The proxy is needed because the Copilot SDK only supports fixed headers for MCP servers, while the token and call ID change on every request.
+
+Only Work IQ's read tools are enabled (`TOOLBOX_TOOLS` in [azure.yaml](azure.yaml)): `ask`, `retrieve`, `search_paths`, `get_schema`, `fetch`, `fetch_blob`, `list_agents`, and `call_function` (read-only). The write tools (`create_entity`, `update_entity`, `delete_entity`, `do_action`) stay off because the agent approves its own tool calls. To add more tools later, add them to the toolbox in `azure.yaml` and to `TOOLBOX_TOOLS`.
+
 ## Screenshots
 
 **Foundry playground.** One prompt builds a landing page and deploys it to a Fabric workspace. The **Log stream** shows each model call, tool call, and result.
@@ -124,6 +142,7 @@ Two skills teach the agent how to use the tools:
   ```
 - A Foundry model deployment. [azure.yaml](azure.yaml) declares `gpt-6.2-sol`; change `services.ai-project.deployments` to a model available in your region.
 - Docker is **not** required. The image builds remotely in Azure Container Registry.
+- For Work IQ: Microsoft 365 Copilot licenses (or Copilot Credits billing) for the users who call it, and the one-time tenant setup in [Permissions](#work-iq-tenant-setup).
 
 ## Permissions
 
@@ -148,6 +167,16 @@ Every hosted agent gets its own managed identity when it's first deployed. Its m
 | **Contributor** | Fabric workspace | Create and update Fabric App items with `rayfin up` |
 
 [Deploy](#deploy) shows the commands to grant them.
+
+### Work IQ tenant setup
+
+A Microsoft Entra **Global Administrator** provisions the Work IQ service principal once per tenant ([docs](https://learn.microsoft.com/microsoft-365/copilot/extensibility/work-iq/enable-work-iq)):
+
+```bash
+az ad sp create --id fdcc1f02-fc51-4226-8753-f668596af7f7
+```
+
+Creating the Work IQ connection needs **Foundry Project Manager** (or higher) on the project. The agent's identity needs no extra role for Work IQ; its **Foundry User** role covers the toolbox, and Work IQ itself runs as the user.
 
 ### Fabric tenant settings
 
@@ -198,11 +227,15 @@ A Fabric admin must enable **Service principals can call Fabric public APIs** (u
 
 ## Deploy
 
-1. Build the image in Azure Container Registry and create the agent version:
+1. Create the Work IQ connection and the `rayfin-tools` toolbox, then build the image in Azure Container Registry and create the agent version:
 
    ```bash
+   azd deploy workiq-mcp-conn
+   azd deploy rayfin-tools
    azd deploy rayfin-hosted-agent
    ```
+
+   `azd deploy` with no service name deploys all three.
 
 2. On the first deploy only, grant the agent's identity its roles:
 
@@ -310,6 +343,7 @@ Change them in [azure.yaml](azure.yaml), or in the playground's **Environment va
 ├── main.py                        # Agent server, Activity handlers, Copilot SDK sessions (BYOK Foundry model)
 ├── m365_progress.py               # Copilot session events → Microsoft 365 Copilot / Teams progress
 ├── event_log.py                   # Copilot session events → log stream
+├── toolbox_proxy.py               # Local MCP proxy: toolbox token + per-request user call ID
 ├── requirements.txt               # Agent server and Copilot SDK (pinned)
 ├── requirements-fabric-tools.txt  # fabric-cicd and Fabric CLI (pinned)
 ├── tests/                         # Unit tests for the progress mapping (pytest)
@@ -344,6 +378,7 @@ To test the Activity path, follow [Test native Activity locally](https://learn.m
 - **Deploys as the agent, not the user.** Apps are created by the agent's identity, and only in workspaces where that identity is a Contributor. Deploying into each user's own workspace would require acting on the user's behalf (on-behalf-of), which isn't implemented. Until then, consider publishing to **Just you** or selected users: anyone who can use the agent can deploy to its workspace.
 - **Shared tools.** The harness runs in `coding-agent` mode and approves its own tool calls. Each conversation gets its own session and folder, but Foundry's sandbox, not the agent, is the isolation boundary.
 - **Live updates show one line at a time.** Teams *plans* (expandable step lists) would show more, but they're a Teams public preview feature that isn't available through Foundry's Activity adapter yet.
+- **Work IQ through Teams and Microsoft 365 Copilot.** Work IQ was verified with Entra callers (playground and `azd ai agent invoke`). Whether a Teams or Microsoft 365 Copilot message carries enough user identity for the toolbox to call Work IQ as that user hasn't been tested yet; if it doesn't, Work IQ calls fail and the agent continues without them.
 - **MCP clients.** Clients such as Claude or ChatGPT need an MCP endpoint in front of the agent, which isn't included here. MCP tool calls also can't show progress.
 - **Model.** The agent uses one Foundry model deployment (`AZURE_AI_MODEL_DEPLOYMENT_NAME`) through managed identity.
 

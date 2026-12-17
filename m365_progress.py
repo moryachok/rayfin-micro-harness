@@ -153,7 +153,12 @@ class ProgressTracker:
         if name in ("web_fetch", "fetch"):
             return f"🌐 Fetching {_clean(args.get('url'), 200)}"
         if server := getattr(data, "mcp_server_name", None):
-            return f"🔧 {server}: {getattr(data, 'mcp_tool_name', None) or name}"
+            tool = getattr(data, "mcp_tool_name", None) or name
+            if "___" in tool:  # toolbox tools are named <server_label>___<tool>
+                server, tool = tool.split("___", 1)
+            detail = args.get("question") or args.get("query")
+            label = f"🔧 {server}: {tool.replace('_', ' ')}"
+            return f"{label}: {_clean(detail, 200)}" if detail else label
         return f"🔧 {name.replace('_', ' ')}"
 
     def answer(self) -> str:
